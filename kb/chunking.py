@@ -45,8 +45,62 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    out: list[dict] = []
+    path: list[tuple[int, str]] = []          # current (level, heading) stack below the H1
+    buf: list[str] = []                       # body lines of the current section
+    in_code = False
+
+    def flush() -> None:
+        body = "\n".join(buf).strip()
+        buf.clear()
+        if not body:
+            return
+        crumb = " > ".join([page["title"]] + [text for _, text in path])
+        for piece in _split(body, max_chars):
+            out.append(_chunk(page, len(out), crumb, f"{crumb}\n\n{piece}"))
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+        heading = None if in_code else _HEADING.match(line)
+        if not heading:
+            buf.append(line)
+            continue
+        flush()                               # before the path changes: it labels the old section
+        level = len(heading.group(1))
+        while path and path[-1][0] >= level:
+            path.pop()
+        if level > 1:                         # the H1 is the page title
+            path.append((level, heading.group(2).strip()))
+    flush()
+    return out
+
+
+def _split(body: str, max_chars: int) -> list[str]:
+    """Pack blank-line separated blocks into pieces of at most `max_chars`. Blank lines inside
+    a code fence do not separate blocks, so a single oversized block stays whole."""
+    if len(body) <= max_chars:
+        return [body]
+    blocks: list[str] = []
+    current: list[str] = []
+    in_code = False
+    for line in body.split("\n"):
+        if _FENCE.match(line):
+            in_code = not in_code
+        if line.strip() or in_code:
+            current.append(line)
+        elif current:
+            blocks.append("\n".join(current))
+            current = []
+    if current:
+        blocks.append("\n".join(current))
+    pieces = [blocks[0]]
+    for block in blocks[1:]:
+        if len(pieces[-1]) + 2 + len(block) <= max_chars:
+            pieces[-1] += "\n\n" + block
+        else:
+            pieces.append(block)
+    return pieces
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

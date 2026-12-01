@@ -24,8 +24,9 @@ ABSTAIN = "the documentation does not cover this"
 
 
 def _systems() -> dict:
-    from . import agentic_rag, compile_wiki, flat_rag, graph_rag
+    from . import agentic_rag, compile_wiki, flat_rag, global_rag, graph_rag
     return {
+        "global": global_rag.answer,          # bonus: community reports + map-reduce (not in the default run)
         "closed_book": flat_rag.closed_book,
         "flat": flat_rag.answer,
         "agentic": agentic_rag.answer,
@@ -43,8 +44,10 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    found = set(pages)
+    return sum(page in found for page in gold) / len(gold)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -60,12 +63,42 @@ Special cases:
 Ignore citation format and wording."""
 
 
+def _verdict_object(reply: str) -> dict | None:
+    """The last JSON object with a "score" in the reply. Reading from the first "{" to the last
+    "}" would score a corrected reply, or one with a [slug] in its prose, as 0."""
+    decoder, found, pos = json.JSONDecoder(), None, reply.find("{")
+    while pos != -1:
+        try:
+            value, end = decoder.raw_decode(reply, pos)
+        except json.JSONDecodeError:
+            pos = reply.find("{", pos + 1)
+            continue
+        if "score" in value:
+            found = value
+        pos = reply.find("{", end)
+    return found
+
+
 def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "abstained on an unanswerable question"}
+    expected = q["expected"] if isinstance(q["expected"], list) else [q["expected"]]
+    reference = "\n".join(f"- {fact}" for fact in expected)
+    prompt = f"Question: {q['question']}\n\nReference answer:\n{reference}\n\nAnswer to grade:\n{answer}\n\nJSON:"
+    reply = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=300)
+    verdict = _verdict_object(reply)
+    if verdict is None:
+        return {"score": 0.0, "reason": f"unreadable judge reply: {reply[:150]}"}
+    try:
+        score = float(verdict["score"])
+    except (TypeError, ValueError):
+        score = 0.0
+    # NaN compares false with everything, so min() keeps the first candidate, 0.0
+    return {"score": min((0.0, 0.5, 1.0), key=lambda allowed: abs(allowed - score)),
+            "reason": str(verdict.get("reason") or "")}
 
 
 # --------------------------------------------------------------------------- run
@@ -153,7 +186,7 @@ def report() -> str:
     by_sys = defaultdict(list)
     for r in latest.values():
         by_sys[r["system"]].append(r)
-    order = [s for s in ["closed_book", "flat", "agentic", "wiki", "graph", "hybrid"] if s in by_sys]
+    order = [s for s in ["closed_book", "flat", "agentic", "wiki", "graph", "hybrid", "global"] if s in by_sys]
     types = sorted({r["type"] for r in latest.values()})
     lines = ["# Benchmark results", "",
              f"{len({r['id'] for r in latest.values()})} questions · generator = MODEL_STRONG "
